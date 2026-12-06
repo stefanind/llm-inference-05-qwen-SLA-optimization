@@ -2,24 +2,6 @@
 
 Measure how much GPU-resident weight storage you can remove while meeting quality and latency targets on one T4. The FP16 reference and quantized candidates use the same PyTorch harness, Qwen checkpoint revision, tokenizer, and WikiText-2 raw data revision.
 
-## Run a quantized candidate
-
-`mixed_precision.py` implements round-to-nearest quantization with packed INT4 MLP projections (64 weights per group) and one shared row-wise INT8 embedding and output matrix. Attention, RMSNorm, and the KV cache retain FP16. The PyTorch reference path dequantizes weights for each linear operation. The measured latency includes that work.
-
-On Colab, upload `mixed_precision.py` and the matching `fp16-validation.json` alongside `benchmark.py`. Run this command in a terminal or add `!` at the start in a notebook cell.
-
-```sh
-python benchmark.py --candidate mixed_precision:load_model --reference fp16-validation.json --output mixed-validation.json
-```
-
-Expose a function such as `load_model(*, model_id, revision, device)` in an importable module. Have it load and quantize the supplied checkpoint and return a `torch.nn.Module` on the supplied device. The module must accept Qwen's Transformers forward arguments, including `past_key_values` and `logits_to_keep`, and return logits plus a Transformers KV cache when caching is enabled. Register packed weights, quantization metadata, and persistent copies as parameters or buffers backed by real tensor storage so the harness can inspect placement and count bytes.
-
-```sh
-python benchmark.py --candidate my_quantizer:load_model --reference results/fp16-validation.json --output results/quantized-validation.json
-```
-
-Use the WikiText-2 raw training split for calibration and validation results to choose your candidate. For the final check, run the FP16 reference once with `--split test`, then run the selected candidate with `--split test` and pass that report to `--reference`.
-
 ## What the report measures
 
 | Metric | Candidate target |
