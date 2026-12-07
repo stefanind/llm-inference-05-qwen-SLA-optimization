@@ -11,25 +11,31 @@ MLP_GROUP_SIZE = 64
 MIN_FP16_SCALE = 2.0**-24
 
 
+def symmetric_scales(values, max_integer):
+    scales = values.abs().amax(dim=-1, keepdim=True) / max_integer
+    return scales.clamp_min_(MIN_FP16_SCALE).half()
+
+
 def quantize_symmetric(groups, max_integer):
     """Quantize the last dimension of each group using its stored FP16 scale."""
     values = groups.detach().float()
-    scales = values.abs().amax(dim=-1, keepdim=True) / max_integer
-    scales = scales.clamp_min_(MIN_FP16_SCALE).half()
+    scales = symmetric_scales(values, max_integer)
     codes = (values / scales.float()).round_().clamp_(-max_integer, max_integer)
     return codes.to(torch.int8), scales
 
 
 class PackedInt4Linear(nn.Module):
-    def __init__(self, linear):
+    def __init__(self, linear, *, quantized=None):
         super().__init__()
         self.in_features = linear.in_features
         self.out_features = linear.out_features
         if self.in_features % MLP_GROUP_SIZE:
             raise ValueError(f"MLP input size must be divisible by {MLP_GROUP_SIZE}")
 
-        groups = linear.weight.reshape(self.out_features, -1, MLP_GROUP_SIZE)
-        codes, scales = quantize_symmetric(groups, max_integer=7)
+        if quantized is None:
+            groups = linear.weight.reshape(self.out_features, -1, MLP_GROUP_SIZE)
+            quantized = quantize_symmetric(groups, max_integer=7)
+        codes, scales = quantized
         nibbles = codes.view(self.out_features, -1).to(torch.uint8) & 0x0F
         # Each byte contains two signed, two's-complement INT4 values.
         packed = nibbles[:, 0::2] | (nibbles[:, 1::2] << 4)
@@ -48,11 +54,13 @@ class PackedInt4Linear(nn.Module):
 
 
 class Int8Embedding(nn.Module):
-    def __init__(self, embedding):
+    def __init__(self, embedding, *, quantized=None):
         super().__init__()
         self.num_embeddings = embedding.num_embeddings
         self.embedding_dim = embedding.embedding_dim
-        weight, scales = quantize_symmetric(embedding.weight, max_integer=127)
+        if quantized is None:
+            quantized = quantize_symmetric(embedding.weight, max_integer=127)
+        weight, scales = quantized
         self.register_buffer("weight", weight)
         self.register_buffer("scales", scales)
 
