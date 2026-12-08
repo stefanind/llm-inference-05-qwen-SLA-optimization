@@ -9,7 +9,7 @@
 | p95 decode time         | 49.39 ms/token       | <= 30 ms/token         | FAIL   |
 | Completed requests      | 100 / 100            | 100 / 100              | PASS   |
 
-Perplexity almost made it (0.016 off). Therefore, some further adjustments are needed to the quantization so that we can squeeze out some more performance. Then, since the result is getting closer, I will run the new changes three times with different seeds and conclude with the average.  Also, everything else is as expected and I am happy the decode throughput did not change drastically.  
+Perplexity almost made it (0.016 off). Therefore, some further adjustments are needed to the quantization so that we can squeeze out some more performance. Then, since the result is getting closer, I will run the new changes three times with different seeds and conclude with the average. Also, everything else is as expected and I am happy the decode throughput did not change drastically.  
 
 The idea here is to now adjust group sizes to be smaller for the weight tensors. This can be done because there is some room left to meet the memory target (10.77 MiB). From this, I know I can't reduce the group size for ALL weight tensors, so I will choose only the MLP or tied embedding weights. 
 

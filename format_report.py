@@ -34,8 +34,10 @@ def format_report(report):
     variant = report["variant"]
     perplexity_limit = report["reference"]["perplexity"] * limits["perplexity_ratio"]
     completed = latency["completed_requests"]
-    timed = workload["timed_requests"]
-    required = limits["completed_requests"]
+    runs = latency.get("runs", [])
+    run_count = len(runs) or 1
+    timed = workload["timed_requests"] * run_count
+    required = limits["completed_requests"] * run_count
 
     if workload["smoke"]:
         summary = "**Smoke run.** A full run is required to qualify for the candidate SLA."
@@ -44,6 +46,7 @@ def format_report(report):
     else:
         summary = f"**Candidate SLA {status(sla['passes'])}.**"
 
+    latency_label = "Median run p95" if runs else "p95"
     table = markdown_table(
         ("Metric", "Measured", "Candidate target", "Result"),
         [
@@ -52,15 +55,15 @@ def format_report(report):
             ("Peak CUDA allocation", mib(latency["peak_cuda_allocated_bytes"]), "-", "-"),
             ("Perplexity", f"{quality['perplexity']:.3f} ({sla['perplexity_ratio']:.3f}x FP16)",
              f"<= {perplexity_limit:.3f} ({limits['perplexity_ratio']:.2f}x FP16)", status(checks["quality"])),
-            ("p95 time to first token", f"{latency['p95_ttft_ms']:.2f} ms",
+            (f"{latency_label} time to first token", f"{latency['p95_ttft_ms']:.2f} ms",
              f"<= {limits['p95_ttft_ms']:g} ms", status(checks["ttft"])),
-            ("p95 decode time", f"{latency['p95_decode_ms_per_token']:.2f} ms/token",
+            (f"{latency_label} decode time", f"{latency['p95_decode_ms_per_token']:.2f} ms/token",
              f"<= {limits['p95_decode_ms_per_token']:g} ms/token", status(checks["decode"])),
             ("Completed requests", f"{completed:,} / {timed:,}",
              f"{required:,} / {required:,}", status(checks["reliability"])),
         ],
     )
-    return "\n".join([
+    lines = [
         "# Qwen quantization benchmark",
         "",
         f"`{workload['model']}` on **{environment['gpu']}** with variant `{variant}`.",
@@ -76,7 +79,31 @@ def format_report(report):
         f"- **Runtime** PyTorch {environment['torch']}, CUDA {environment['cuda']}, "
         f"Transformers {environment['transformers']}.",
         "",
-    ])
+    ]
+    if runs:
+        ttft_min, ttft_max = latency["p95_ttft_ms_range"]
+        decode_min, decode_max = latency["p95_decode_ms_per_token_range"]
+        lines.extend([
+            "## Latency runs",
+            "",
+            f"Each run has {workload['warmup_requests']} warm-ups and {workload['timed_requests']} timed requests.",
+            "",
+            markdown_table(
+                ("Run", "p95 TTFT", "p95 decode", "Completed", "SLA"),
+                [
+                    (str(index), f"{run['p95_ttft_ms']:.2f} ms",
+                     f"{run['p95_decode_ms_per_token']:.2f} ms/token",
+                     f"{run['completed_requests']} / {workload['timed_requests']}",
+                     status(run["sla"]["passes"]))
+                    for index, run in enumerate(runs, start=1)
+                ],
+            ),
+            "",
+            f"- **Run p95 TTFT range** {ttft_min:.2f} to {ttft_max:.2f} ms.",
+            f"- **Run p95 decode range** {decode_min:.2f} to {decode_max:.2f} ms/token.",
+            "",
+        ])
+    return "\n".join(lines)
 
 
 def main():

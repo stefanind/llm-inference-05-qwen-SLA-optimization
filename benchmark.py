@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 from pathlib import Path
+from statistics import median
 
 import torch
 import torch.nn.functional as F
@@ -163,14 +164,50 @@ def score_sla(quality, latency, reference_perplexity, smoke):
     return {"perplexity_ratio": ratio, "checks": checks, "passes": not smoke and all(checks.values())}
 
 
+def summarize_latency(runs, quality, reference_perplexity, smoke):
+    if len(runs) == 1:
+        latency = runs[0]
+        return latency, score_sla(quality, latency, reference_perplexity, smoke)
+
+    scored_runs = [
+        {**run, "sla": score_sla(quality, run, reference_perplexity, smoke)} for run in runs
+    ]
+    latency = {
+        "aggregation": "median of run-level p95 values",
+        "weight_bytes": max(run["weight_bytes"] for run in runs),
+        "peak_cuda_allocated_bytes": max(run["peak_cuda_allocated_bytes"] for run in runs),
+        "completed_requests": sum(run["completed_requests"] for run in runs),
+        "runs": scored_runs,
+    }
+    for metric in ("p95_ttft_ms", "p95_decode_ms_per_token"):
+        values = [run[metric] for run in runs]
+        latency[metric] = median(values)
+        latency[f"{metric}_range"] = [min(values), max(values)]
+
+    run_scores = [run["sla"] for run in scored_runs]
+    sla = {
+        "perplexity_ratio": run_scores[0]["perplexity_ratio"],
+        "checks": {key: all(score["checks"][key] for score in run_scores) for key in run_scores[0]["checks"]},
+        "passes": all(score["passes"] for score in run_scores),
+    }
+    return latency, sla
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="Destination for the JSON report")
     parser.add_argument("--split", choices=("validation", "test"), default="validation")
     parser.add_argument("--candidate", metavar="MODULE:FUNCTION", help="Load your quantized model")
     parser.add_argument("--reference", type=Path, help="FP16 report from the matching workload")
+    parser.add_argument(
+        "--latency-runs", type=int, default=1, help="Number of latency runs (default: 1)"
+    )
     parser.add_argument("--smoke", action="store_true", help="Run a short check without SLA certification")
     args = parser.parse_args()
+
+    run_count = args.latency_runs
+    if run_count < 1:
+        parser.error("--latency-runs must be positive")
 
     loader = load_fp16
     if args.candidate:
@@ -223,11 +260,7 @@ def main():
             parser.error("Use an FP16 report from the same workload, GPU model, and runtime versions")
         loader = getattr(importlib.import_module(module), function)
 
-    print(f"Loading {args.candidate or 'fp16'} on {environment['gpu']}", flush=True)
     tokenizer = transformers.AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-    model = loader(model_id=MODEL_ID, revision=MODEL_REVISION, device=device).eval()
-    resident_weight_bytes(model, device)
-
     prompt_count = warmup_requests + timed_requests
     train_tokens = read_tokens(tokenizer, "train", limit=prompt_count * PROMPT_TOKENS)
     if train_tokens.numel() != prompt_count * PROMPT_TOKENS:
@@ -236,32 +269,46 @@ def main():
     quality_limit = 2 * WINDOW_TOKENS if args.smoke else None
     quality_tokens = read_tokens(tokenizer, args.split, limit=quality_limit)
 
-    print(f"Running {timed_requests} timed requests after {warmup_requests} warm-ups", flush=True)
-    latency = measure_latency(model, prompts, device, warmup_requests)
-    print(f"Scoring perplexity on {args.split}", flush=True)
+    variant = args.candidate or "fp16"
+    print(f"Loading {variant} on {environment['gpu']}", flush=True)
+    model = loader(model_id=MODEL_ID, revision=MODEL_REVISION, device=device).eval()
+    resident_weight_bytes(model, device)
+
+    print(f"Each run has {timed_requests} timed requests after {warmup_requests} warm-ups", flush=True)
+    latency_runs = []
+    for run in range(1, run_count + 1):
+        print(f"Latency run {run}/{run_count}", flush=True)
+        latency_runs.append(measure_latency(model, prompts, device, warmup_requests))
+
+    print(f"Scoring {variant} perplexity on {args.split}", flush=True)
     quality = measure_perplexity(model, quality_tokens, device)
-    latency["weight_bytes"] = max(latency["weight_bytes"], resident_weight_bytes(model, device))
-    reference_perplexity = quality["perplexity"] if reference is None else reference["quality"]["perplexity"]
+    weight_bytes = resident_weight_bytes(model, device)
+    for run in latency_runs:
+        run["weight_bytes"] = max(run["weight_bytes"], weight_bytes)
+
+    reference_perplexity = reference["quality"]["perplexity"] if reference else quality["perplexity"]
+    latency, sla = summarize_latency(latency_runs, quality, reference_perplexity, args.smoke)
     report = {
-        "variant": args.candidate or "fp16",
+        "variant": variant,
         "workload": workload,
         "environment": environment,
         "quality": quality,
         "latency": latency,
         "limits": LIMITS,
         "reference": {"path": str(args.reference) if args.reference else None, "perplexity": reference_perplexity},
-        "sla": score_sla(quality, latency, reference_perplexity, args.smoke),
+        "sla": sla,
     }
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"Weights: {latency['weight_bytes'] / 1024**2:.2f} MiB | PPL: {quality['perplexity']:.3f}")
+    label = "Median run p95" if run_count > 1 else "p95"
     print(
-        f"p95 TTFT: {latency['p95_ttft_ms']:.2f} ms | "
-        f"p95 decode: {latency['p95_decode_ms_per_token']:.2f} ms/token"
+        f"{label} TTFT: {latency['p95_ttft_ms']:.2f} ms | "
+        f"{label} decode: {latency['p95_decode_ms_per_token']:.2f} ms/token"
     )
     if args.candidate and not args.smoke:
-        print("Candidate SLA: PASS" if report["sla"]["passes"] else "Candidate SLA: FAIL")
+        print("Candidate SLA: PASS" if sla["passes"] else "Candidate SLA: FAIL")
     print(f"Report: {args.output}")
 
 

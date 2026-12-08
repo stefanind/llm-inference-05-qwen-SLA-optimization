@@ -54,24 +54,21 @@ def gptq_codes(weight, inverse_factor, inactive, *, group_size, max_integer):
     columns, rows = working.shape
     working[inactive] = 0
 
-    # GPTQ block width is independent of scale granularity. Keep each scale
-    # boundary aligned with a block start so scales see all prior corrections.
-    block_size = min(SOLVER_BLOCK_SIZE, group_size)
-    if columns % group_size or group_size % block_size:
+    # A scale group must fit inside a solver block or span whole blocks.
+    block_size = SOLVER_BLOCK_SIZE
+    if group_size <= 0 or columns % group_size or (group_size % block_size and block_size % group_size):
         raise ValueError("GPTQ group size must divide input width and align with solver blocks")
     codes = torch.empty_like(working, dtype=torch.int8)
     scales = weight.new_empty((rows, columns // group_size, 1), dtype=torch.float16)
 
     for start in range(0, columns, block_size):
-        end = start + block_size
-        if start % group_size == 0:
-            group = start // group_size
-            scale = symmetric_scales(working[start:start + group_size].T, max_integer)
-            scales[:, group] = scale
-            scale = scale.squeeze(-1).float()
-
+        end = min(start + block_size, columns)
         errors = torch.empty_like(working[start:end])
         for column in range(start, end):
+            if column % group_size == 0:
+                scale = symmetric_scales(working[column:column + group_size].T, max_integer)
+                scales[:, column // group_size] = scale
+                scale = scale.squeeze(-1).float()
             values = working[column]
             rounded = (values / scale).round_().clamp_(-max_integer, max_integer)
             codes[column].copy_(rounded)
@@ -88,7 +85,7 @@ def gptq_codes(weight, inverse_factor, inactive, *, group_size, max_integer):
     return codes.T.contiguous(), scales
 
 
-def quantize_mlp(layer, hidden_states, attention_kwargs):
+def quantize_mlp(layer, hidden_states, attention_kwargs, group_size):
     """Replay one Qwen block, quantizing the down projection after gate and up."""
     residuals = []
     inputs = []
@@ -103,21 +100,21 @@ def quantize_mlp(layer, hidden_states, attention_kwargs):
     for name in ("gate_proj", "up_proj"):
         projection = getattr(mlp, name)
         quantized = gptq_codes(
-            projection.weight, factor, inactive, group_size=MLP_GROUP_SIZE, max_integer=7
+            projection.weight, factor, inactive, group_size=group_size, max_integer=7
         )
-        setattr(mlp, name, PackedInt4Linear(projection, quantized=quantized))
+        setattr(mlp, name, PackedInt4Linear(projection, group_size=group_size, quantized=quantized))
 
     down_inputs = [mlp.act_fn(mlp.gate_proj(batch)) * mlp.up_proj(batch) for batch in inputs]
     factor, inactive = factor_inverse_hessian(activation_hessian(down_inputs))
     quantized = gptq_codes(
-        mlp.down_proj.weight, factor, inactive, group_size=MLP_GROUP_SIZE, max_integer=7
+        mlp.down_proj.weight, factor, inactive, group_size=group_size, max_integer=7
     )
-    mlp.down_proj = PackedInt4Linear(mlp.down_proj, quantized=quantized)
+    mlp.down_proj = PackedInt4Linear(mlp.down_proj, group_size=group_size, quantized=quantized)
     return torch.cat([residual + mlp.down_proj(batch) for residual, batch in zip(residuals, down_inputs)])
 
 
 @torch.no_grad()
-def quantize_model(model, calibration_windows):
+def quantize_model(model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE):
     """Calibrate a Qwen2 model in place and return its packed runtime model."""
     if calibration_windows.ndim != 2 or calibration_windows.numel() == 0:
         raise ValueError("Expected a nonempty matrix of calibration token IDs")
@@ -150,8 +147,8 @@ def quantize_model(model, calibration_windows):
     }
 
     for index, layer in enumerate(decoder.layers, start=1):
-        print(f"GPTQ: calibrating MLP {index}/{len(decoder.layers)}", flush=True)
-        hidden_states = quantize_mlp(layer, hidden_states, attention_kwargs)
+        print(f"GPTQ group {mlp_group_size}: calibrating MLP {index}/{len(decoder.layers)}", flush=True)
+        hidden_states = quantize_mlp(layer, hidden_states, attention_kwargs, mlp_group_size)
 
     print("GPTQ: calibrating the shared INT8 embedding and LM head", flush=True)
     factor, inactive = factor_inverse_hessian(
@@ -166,14 +163,22 @@ def quantize_model(model, calibration_windows):
     return model.eval()
 
 
-def load_model(*, model_id, revision, device):
-    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
+def sample_calibration_windows(tokenizer):
     tokens = read_tokens(tokenizer, "train")
     count = tokens.numel() // WINDOW_TOKENS
     if count < CALIBRATION_WINDOWS:
         raise ValueError(f"WikiText-2 train must supply {CALIBRATION_WINDOWS} full calibration windows")
     generator = torch.Generator().manual_seed(CALIBRATION_SEED)
     indices = torch.randperm(count, generator=generator)[:CALIBRATION_WINDOWS]
-    windows = tokens[:count * WINDOW_TOKENS].view(count, WINDOW_TOKENS)[indices]
+    return tokens[:count * WINDOW_TOKENS].view(count, WINDOW_TOKENS)[indices]
+
+
+def load_model(*, model_id, revision, device, mlp_group_size=MLP_GROUP_SIZE):
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
+    windows = sample_calibration_windows(tokenizer)
     model = load_fp16(model_id=model_id, revision=revision, device=device)
-    return quantize_model(model, windows)
+    return quantize_model(model, windows, mlp_group_size=mlp_group_size)
+
+
+def load_group32(*, model_id, revision, device):
+    return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=32)

@@ -25,17 +25,20 @@ def quantize_symmetric(groups, max_integer):
 
 
 class PackedInt4Linear(nn.Module):
-    def __init__(self, linear, *, quantized=None):
+    def __init__(self, linear, *, group_size=MLP_GROUP_SIZE, quantized=None):
         super().__init__()
         self.in_features = linear.in_features
         self.out_features = linear.out_features
-        if self.in_features % MLP_GROUP_SIZE:
-            raise ValueError(f"MLP input size must be divisible by {MLP_GROUP_SIZE}")
+        self.group_size = group_size
+        if group_size <= 0 or group_size % 2 or self.in_features % group_size:
+            raise ValueError("INT4 group size must be a positive even divisor of the input width")
 
         if quantized is None:
-            groups = linear.weight.reshape(self.out_features, -1, MLP_GROUP_SIZE)
+            groups = linear.weight.reshape(self.out_features, -1, group_size)
             quantized = quantize_symmetric(groups, max_integer=7)
         codes, scales = quantized
+        if scales.shape != (self.out_features, self.in_features // group_size, 1):
+            raise ValueError("INT4 scales do not match the configured group size")
         nibbles = codes.view(self.out_features, -1).to(torch.uint8) & 0x0F
         # Each byte contains two signed, two's-complement INT4 values.
         packed = nibbles[:, 0::2] | (nibbles[:, 1::2] << 4)
@@ -48,7 +51,7 @@ class PackedInt4Linear(nn.Module):
         high = self.packed_weight >> 4
         nibbles = torch.stack((low, high), dim=-1)
         codes = (nibbles ^ 8).to(torch.int8).sub_(8)
-        groups = codes.reshape(self.out_features, -1, MLP_GROUP_SIZE)
+        groups = codes.reshape(self.out_features, -1, self.group_size)
         weight = groups.to(self.scales.dtype).mul_(self.scales)
         return F.linear(inputs, weight.view(self.out_features, self.in_features), self.bias)
 
