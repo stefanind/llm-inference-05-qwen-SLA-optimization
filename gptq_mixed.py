@@ -115,7 +115,7 @@ def quantize_mlp(layer, hidden_states, attention_kwargs, group_size):
 
 
 @torch.no_grad()
-def quantize_model(model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE):
+def quantize_model(model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE, embedding_group_size=None):
     """Calibrate a Qwen2 model in place and return its packed runtime model."""
     if calibration_windows.ndim != 2 or calibration_windows.numel() == 0:
         raise ValueError("Expected a nonempty matrix of calibration token IDs")
@@ -129,6 +129,8 @@ def quantize_model(model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE)
         or embedding.weight.dtype != torch.float16
     ):
         raise ValueError("Expected FP16 Qwen2 with full attention and a tied embedding and LM head")
+    if embedding_group_size is None:
+        embedding_group_size = embedding.embedding_dim
 
     model.eval()
     decoder = model.model
@@ -151,14 +153,16 @@ def quantize_model(model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE)
         print(f"GPTQ group {mlp_group_size}: calibrating MLP {index}/{len(decoder.layers)}", flush=True)
         hidden_states = quantize_mlp(layer, hidden_states, attention_kwargs, mlp_group_size)
 
-    print("GPTQ: calibrating the shared INT8 embedding and LM head", flush=True)
+    print(f"GPTQ group {embedding_group_size}: calibrating the shared INT8 embedding and LM head", flush=True)
     factor, inactive = factor_inverse_hessian(
         activation_hessian(decoder.norm(batch) for batch in hidden_states.split(CALIBRATION_BATCH_SIZE))
     )
     codes, scales = gptq_codes(
-        embedding.weight, factor, inactive, group_size=embedding.embedding_dim, max_integer=127
+        embedding.weight, factor, inactive, group_size=embedding_group_size, max_integer=127
     )
-    int8_embedding = Int8Embedding(embedding, quantized=(codes, scales.squeeze(-1)))
+    int8_embedding = Int8Embedding(
+        embedding, group_size=embedding_group_size, quantized=(codes, scales.squeeze(-1))
+    )
     model.set_input_embeddings(int8_embedding)
     model.set_output_embeddings(Int8LMHead(int8_embedding, head.bias))
     return model.eval()
@@ -175,13 +179,23 @@ def sample_calibration_windows(tokenizer, *, dataset="wikitext"):
     return tokens[:count * WINDOW_TOKENS].view(count, WINDOW_TOKENS)[indices]
 
 
-def load_model(*, model_id, revision, device, mlp_group_size=MLP_GROUP_SIZE, calibration_dataset="wikitext"):
+def load_model(
+    *,
+    model_id,
+    revision,
+    device,
+    mlp_group_size=MLP_GROUP_SIZE,
+    embedding_group_size=None,
+    calibration_dataset="wikitext",
+):
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
     source = CALIBRATION_SOURCES[calibration_dataset]
     print(f"GPTQ: sampling {CALIBRATION_WINDOWS} calibration windows from {source['dataset']} train", flush=True)
     windows = sample_calibration_windows(tokenizer, dataset=calibration_dataset)
     model = load_fp16(model_id=model_id, revision=revision, device=device)
-    model = quantize_model(model, windows, mlp_group_size=mlp_group_size)
+    model = quantize_model(
+        model, windows, mlp_group_size=mlp_group_size, embedding_group_size=embedding_group_size
+    )
     model.calibration_metadata = {
         **source,
         "windows": windows.shape[0],
@@ -197,3 +211,9 @@ def load_group32(*, model_id, revision, device):
 
 def load_group32_c4(*, model_id, revision, device):
     return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=32, calibration_dataset="c4")
+
+
+def load_mlp64_embedding32(*, model_id, revision, device):
+    return load_model(
+        model_id=model_id, revision=revision, device=device, mlp_group_size=64, embedding_group_size=32
+    )

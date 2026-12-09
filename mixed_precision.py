@@ -57,19 +57,33 @@ class PackedInt4Linear(nn.Module):
 
 
 class Int8Embedding(nn.Module):
-    def __init__(self, embedding, *, quantized=None):
+    def __init__(self, embedding, *, group_size=None, quantized=None):
         super().__init__()
         self.num_embeddings = embedding.num_embeddings
         self.embedding_dim = embedding.embedding_dim
+        self.group_size = self.embedding_dim if group_size is None else group_size
+        if self.group_size <= 0 or self.embedding_dim % self.group_size:
+            raise ValueError("INT8 group size must be a positive divisor of the embedding width")
+
         if quantized is None:
-            quantized = quantize_symmetric(embedding.weight, max_integer=127)
-        weight, scales = quantized
+            groups = embedding.weight.unflatten(-1, (-1, self.group_size))
+            codes, scales = quantize_symmetric(groups, max_integer=127)
+            weight = codes.flatten(-2)
+            scales = scales.squeeze(-1)
+        else:
+            weight, scales = quantized
+        scale_shape = (self.num_embeddings, self.embedding_dim // self.group_size)
+        if weight.shape != embedding.weight.shape or scales.shape != scale_shape:
+            raise ValueError("INT8 weights and scales do not match the configured embedding groups")
         self.register_buffer("weight", weight)
         self.register_buffer("scales", scales)
 
+    def dequantize(self, codes, scales):
+        groups = codes.unflatten(-1, (-1, self.group_size)).to(scales.dtype)
+        return groups.mul_(scales.unsqueeze(-1)).flatten(-2)
+
     def forward(self, input_ids):
-        rows = self.weight[input_ids].to(self.scales.dtype)
-        return rows.mul_(self.scales[input_ids])
+        return self.dequantize(self.weight[input_ids], self.scales[input_ids])
 
 
 class Int8LMHead(nn.Module):
@@ -79,8 +93,7 @@ class Int8LMHead(nn.Module):
         self.register_buffer("bias", bias.detach() if bias is not None else None)
 
     def forward(self, hidden_states):
-        weight = self.embedding.weight.to(self.embedding.scales.dtype)
-        weight.mul_(self.embedding.scales)
+        weight = self.embedding.dequantize(self.embedding.weight, self.embedding.scales)
         return F.linear(hidden_states, weight, self.bias)
 
 
