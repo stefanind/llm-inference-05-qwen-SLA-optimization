@@ -4,7 +4,7 @@ import torch
 from transformers import AutoTokenizer
 from transformers.masking_utils import create_causal_mask
 
-from benchmark import WINDOW_TOKENS, load_fp16, read_tokens
+from benchmark_inputs import C4_TRAIN, WIKITEXT_TRAIN, WINDOW_TOKENS, load_fp16, read_c4_tokens, read_tokens
 from mixed_precision import (
     MLP_GROUP_SIZE,
     Int8Embedding,
@@ -19,6 +19,7 @@ CALIBRATION_SEED = 0
 CALIBRATION_BATCH_SIZE = 4
 SOLVER_BLOCK_SIZE = 64
 HESSIAN_DAMPING = 0.01
+CALIBRATION_SOURCES = {"wikitext": WIKITEXT_TRAIN, "c4": C4_TRAIN}
 
 
 def activation_hessian(batches):
@@ -163,22 +164,36 @@ def quantize_model(model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE)
     return model.eval()
 
 
-def sample_calibration_windows(tokenizer):
-    tokens = read_tokens(tokenizer, "train")
+def sample_calibration_windows(tokenizer, *, dataset="wikitext"):
+    source = CALIBRATION_SOURCES[dataset]
+    tokens = read_c4_tokens(tokenizer) if dataset == "c4" else read_tokens(tokenizer, "train")
     count = tokens.numel() // WINDOW_TOKENS
     if count < CALIBRATION_WINDOWS:
-        raise ValueError(f"WikiText-2 train must supply {CALIBRATION_WINDOWS} full calibration windows")
+        raise ValueError(f"{source['dataset']} train must supply {CALIBRATION_WINDOWS} full calibration windows")
     generator = torch.Generator().manual_seed(CALIBRATION_SEED)
     indices = torch.randperm(count, generator=generator)[:CALIBRATION_WINDOWS]
     return tokens[:count * WINDOW_TOKENS].view(count, WINDOW_TOKENS)[indices]
 
 
-def load_model(*, model_id, revision, device, mlp_group_size=MLP_GROUP_SIZE):
+def load_model(*, model_id, revision, device, mlp_group_size=MLP_GROUP_SIZE, calibration_dataset="wikitext"):
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
-    windows = sample_calibration_windows(tokenizer)
+    source = CALIBRATION_SOURCES[calibration_dataset]
+    print(f"GPTQ: sampling {CALIBRATION_WINDOWS} calibration windows from {source['dataset']} train", flush=True)
+    windows = sample_calibration_windows(tokenizer, dataset=calibration_dataset)
     model = load_fp16(model_id=model_id, revision=revision, device=device)
-    return quantize_model(model, windows, mlp_group_size=mlp_group_size)
+    model = quantize_model(model, windows, mlp_group_size=mlp_group_size)
+    model.calibration_metadata = {
+        **source,
+        "windows": windows.shape[0],
+        "window_tokens": windows.shape[1],
+        "seed": CALIBRATION_SEED,
+    }
+    return model
 
 
 def load_group32(*, model_id, revision, device):
     return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=32)
+
+
+def load_group32_c4(*, model_id, revision, device):
+    return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=32, calibration_dataset="c4")

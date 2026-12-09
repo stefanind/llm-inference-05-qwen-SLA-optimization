@@ -107,9 +107,5 @@ So from all this, I have decided so far to quantize the MLP weights to INT4, the
 
 On a side note: choosing to keep FP16 is also a specific decision because we only have 2 kv heads, meaning that keeping a higher precision for attention is beneficial since the impact of quantization has a higher effect due to the low group size for grouped query attention. 
 
-
-
-I'm thinking if there is a tool that takes into consideration many of these starting assumptions. What pops to mind is AWQ and/or GPTQ because I want to quantize with the focus of keeping perplexity below my target. So then which technique to use? I could implement and benchmark both but there is likely an intelligent way to decide which one is better to use. 
-
-I already know that GPTQ requires computing the Hessian, which is much more expensive than AWQ (a study (https://pmc.ncbi.nlm.nih.gov/articles/PMC11728678/?utm_source=chatgpt.com) does show this), e.g., for the MLP down proj which has shape (4864, 896), AWQ only needs a vector of 4864 elements whereas GPTQ requires the Hessian, which is a matrix of (4864, 4864). Assuming fp32 for both statistics, there is ~20KiB for AWQ and ~90MiB for GPTQ. 
+I expect the memory to drop below the requirement, but I also expect the decode throughput to increase (because of the computation + overhead involved with dequantization) and the perplexity to increase (because of the loss of numerical precision). I just don't know by how much, so the experiment of RTN quantization will determine what to do next.  
 

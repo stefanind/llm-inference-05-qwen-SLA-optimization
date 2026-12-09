@@ -38,6 +38,7 @@ def format_report(report):
     run_count = len(runs) or 1
     timed = workload["timed_requests"] * run_count
     required = limits["completed_requests"] * run_count
+    calibration = report.get("calibration")
 
     if workload["smoke"]:
         summary = "**Smoke run.** A full run is required to qualify for the candidate SLA."
@@ -76,10 +77,17 @@ def format_report(report):
         f"{workload['output_tokens']} generated tokens, {workload['warmup_requests']} warm-up requests.",
         f"- **Quality evaluation** {workload['dataset_config']} `{workload['quality_split']}` split, "
         f"{quality['scored_tokens']:,} scored tokens.",
+    ]
+    if calibration:
+        lines.append(
+            f"- **Calibration** `{calibration['dataset']}` ({calibration['config']}, {calibration['split']}), "
+            f"{calibration['windows']} windows of {calibration['window_tokens']} tokens, seed {calibration['seed']}."
+        )
+    lines.extend([
         f"- **Runtime** PyTorch {environment['torch']}, CUDA {environment['cuda']}, "
         f"Transformers {environment['transformers']}.",
         "",
-    ]
+    ])
     if runs:
         ttft_min, ttft_max = latency["p95_ttft_ms_range"]
         decode_min, decode_max = latency["p95_decode_ms_per_token_range"]

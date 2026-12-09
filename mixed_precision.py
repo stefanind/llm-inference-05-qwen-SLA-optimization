@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from benchmark import load_fp16
+from benchmark_inputs import load_fp16
 
 
 MLP_GROUP_SIZE = 64
