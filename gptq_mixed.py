@@ -1,4 +1,4 @@
-"""Calibrate packed INT4 MLP weights and a tied INT8 table with GPTQ."""
+"""Calibrate packed INT4 MLPs and a tied quantized table with GPTQ."""
 
 import torch
 from transformers import AutoTokenizer
@@ -8,8 +8,9 @@ from benchmark_inputs import C4_TRAIN, WIKITEXT_TRAIN, WINDOW_TOKENS, load_fp16,
 from mixed_precision import (
     MLP_GROUP_SIZE,
     Int8Embedding,
-    Int8LMHead,
+    PackedInt4Embedding,
     PackedInt4Linear,
+    TiedQuantizedLMHead,
     symmetric_scales,
 )
 
@@ -115,10 +116,14 @@ def quantize_mlp(layer, hidden_states, attention_kwargs, group_size):
 
 
 @torch.no_grad()
-def quantize_model(model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE, embedding_group_size=None):
+def quantize_model(
+    model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE, embedding_group_size=None, embedding_bits=8
+):
     """Calibrate a Qwen2 model in place and return its packed runtime model."""
     if calibration_windows.ndim != 2 or calibration_windows.numel() == 0:
         raise ValueError("Expected a nonempty matrix of calibration token IDs")
+    if embedding_bits not in (4, 8):
+        raise ValueError("The tied embedding supports INT4 and INT8 quantization")
 
     embedding = model.get_input_embeddings()
     head = model.get_output_embeddings()
@@ -153,18 +158,27 @@ def quantize_model(model, calibration_windows, *, mlp_group_size=MLP_GROUP_SIZE,
         print(f"GPTQ group {mlp_group_size}: calibrating MLP {index}/{len(decoder.layers)}", flush=True)
         hidden_states = quantize_mlp(layer, hidden_states, attention_kwargs, mlp_group_size)
 
-    print(f"GPTQ group {embedding_group_size}: calibrating the shared INT8 embedding and LM head", flush=True)
+    print(
+        f"GPTQ group {embedding_group_size}: calibrating the shared INT{embedding_bits} embedding and LM head",
+        flush=True,
+    )
     factor, inactive = factor_inverse_hessian(
         activation_hessian(decoder.norm(batch) for batch in hidden_states.split(CALIBRATION_BATCH_SIZE))
     )
     codes, scales = gptq_codes(
-        embedding.weight, factor, inactive, group_size=embedding_group_size, max_integer=127
+        embedding.weight, factor, inactive,
+        group_size=embedding_group_size, max_integer=2 ** (embedding_bits - 1) - 1,
     )
-    int8_embedding = Int8Embedding(
-        embedding, group_size=embedding_group_size, quantized=(codes, scales.squeeze(-1))
-    )
-    model.set_input_embeddings(int8_embedding)
-    model.set_output_embeddings(Int8LMHead(int8_embedding, head.bias))
+    if embedding_bits == 4:
+        quantized_embedding = PackedInt4Embedding(
+            embedding, group_size=embedding_group_size, quantized=(codes, scales)
+        )
+    else:
+        quantized_embedding = Int8Embedding(
+            embedding, group_size=embedding_group_size, quantized=(codes, scales.squeeze(-1))
+        )
+    model.set_input_embeddings(quantized_embedding)
+    model.set_output_embeddings(TiedQuantizedLMHead(quantized_embedding, head.bias))
     return model.eval()
 
 
@@ -186,6 +200,7 @@ def load_model(
     device,
     mlp_group_size=MLP_GROUP_SIZE,
     embedding_group_size=None,
+    embedding_bits=8,
     calibration_dataset="wikitext",
 ):
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
@@ -194,7 +209,10 @@ def load_model(
     windows = sample_calibration_windows(tokenizer, dataset=calibration_dataset)
     model = load_fp16(model_id=model_id, revision=revision, device=device)
     model = quantize_model(
-        model, windows, mlp_group_size=mlp_group_size, embedding_group_size=embedding_group_size
+        model, windows,
+        mlp_group_size=mlp_group_size,
+        embedding_group_size=embedding_group_size,
+        embedding_bits=embedding_bits,
     )
     model.calibration_metadata = {
         **source,
@@ -207,6 +225,15 @@ def load_model(
 
 def load_group16(*, model_id, revision, device):
     return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=16)
+
+
+def load_mlp16_embedding32_int4(*, model_id, revision, device):
+    return load_model(
+        model_id=model_id, revision=revision, device=device,
+        mlp_group_size=16,
+        embedding_group_size=32,
+        embedding_bits=4,
+    )
 
 
 def load_group32(*, model_id, revision, device):

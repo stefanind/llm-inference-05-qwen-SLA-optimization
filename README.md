@@ -18,3 +18,13 @@ Measure how much GPU-resident weight storage you can remove while meeting qualit
 
 The output JSON includes per-request latency samples, runtime versions, benchmark settings, and the SLA checks. An execution error aborts the run. Among configurations that pass, the smallest `latency.weight_bytes` wins.
 
+## Evaluate GPTQ with group-16 MLPs and a group-32 tied INT4 table
+
+The candidate uses GPTQ INT4 for the MLP projections and for the shared embedding and output head. It calibrates on WikiText-2 train, scores perplexity on the full validation split, and runs the standard latency benchmark once. Projected resident weight storage is 344.20 MiB.
+
+```bash
+python benchmark.py --candidate gptq_mixed:load_mlp16_embedding32_int4 \
+  --reference results/fp16-validation.json \
+  --output results/gptq-mlp-g16-embed-int4-g32-validation.json
+```
+

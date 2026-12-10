@@ -105,6 +105,7 @@ def main():
             parser.error("Use an FP16 report from the same workload, GPU model, and runtime versions")
         loader = getattr(importlib.import_module(module), function)
 
+    print(f"Preparing the tokenizer and WikiText-2 {args.split} data", flush=True)
     tokenizer = transformers.AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     if not args.quality_only:
         prompt_count = warmup_requests + timed_requests

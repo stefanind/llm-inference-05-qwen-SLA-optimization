@@ -35,7 +35,8 @@ def resident_weight_bytes(model, device):
 def measure_perplexity(model, tokens, device):
     total_loss = 0.0
     scored_tokens = 0
-    for window in tokens.split(WINDOW_TOKENS):
+    windows = tokens.split(WINDOW_TOKENS)
+    for index, window in enumerate(windows, start=1):
         if window.numel() < 2:
             continue
         window = window.to(device)
@@ -43,6 +44,8 @@ def measure_perplexity(model, tokens, device):
         loss = F.cross_entropy(output.logits[0].float(), window[1:], reduction="sum")
         total_loss += loss.item()
         scored_tokens += window.numel() - 1
+        if index % 64 == 0:
+            print(f"Perplexity progress {index}/{len(windows)} windows", flush=True)
     if scored_tokens == 0 or not math.isfinite(total_loss):
         raise ValueError("Perplexity scoring requires tokens and finite losses")
     mean_loss = total_loss / scored_tokens
@@ -95,7 +98,8 @@ def measure_latency(model, prompts, device, warmup_requests):
 
     start, first, end = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
     samples = []
-    for prompt in prompts[warmup_requests:]:
+    timed_prompts = prompts[warmup_requests:]
+    for index, prompt in enumerate(timed_prompts, start=1):
         prompt = prompt.unsqueeze(0).to(device)
         start.record()
         decode(model, prompt, first.record)
@@ -105,6 +109,8 @@ def measure_latency(model, prompts, device, warmup_requests):
             "ttft_ms": start.elapsed_time(first),
             "decode_ms_per_token": first.elapsed_time(end) / (OUTPUT_TOKENS - 1),
         })
+        if index % 10 == 0 or index == len(timed_prompts):
+            print(f"Latency progress {index}/{len(timed_prompts)} timed requests", flush=True)
 
     return {
         "weight_bytes": max(weight_bytes, resident_weight_bytes(model, device)),
