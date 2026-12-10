@@ -116,16 +116,24 @@ def measure_latency(model, prompts, device, warmup_requests):
     }
 
 
-def score_sla(quality, latency, reference_perplexity, smoke):
+def score_quality(quality, weight_bytes, reference_perplexity):
     ratio = quality["perplexity"] / reference_perplexity
     checks = {
-        "weights": latency["weight_bytes"] <= LIMITS["weight_bytes"],
+        "weights": weight_bytes <= LIMITS["weight_bytes"],
         "quality": ratio <= LIMITS["perplexity_ratio"],
-        "ttft": latency["p95_ttft_ms"] <= LIMITS["p95_ttft_ms"],
-        "decode": latency["p95_decode_ms_per_token"] <= LIMITS["p95_decode_ms_per_token"],
-        "reliability": latency["completed_requests"] == LIMITS["completed_requests"],
     }
-    return {"perplexity_ratio": ratio, "checks": checks, "passes": not smoke and all(checks.values())}
+    return {"perplexity_ratio": ratio, "checks": checks, "passes": None}
+
+
+def score_sla(quality, latency, reference_perplexity, smoke):
+    sla = score_quality(quality, latency["weight_bytes"], reference_perplexity)
+    sla["checks"].update(
+        ttft=latency["p95_ttft_ms"] <= LIMITS["p95_ttft_ms"],
+        decode=latency["p95_decode_ms_per_token"] <= LIMITS["p95_decode_ms_per_token"],
+        reliability=latency["completed_requests"] == LIMITS["completed_requests"],
+    )
+    sla["passes"] = not smoke and all(sla["checks"].values())
+    return sla
 
 
 def summarize_latency(runs, quality, reference_perplexity, smoke):

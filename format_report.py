@@ -33,37 +33,40 @@ def format_report(report):
     checks = sla["checks"]
     variant = report["variant"]
     perplexity_limit = report["reference"]["perplexity"] * limits["perplexity_ratio"]
-    completed = latency["completed_requests"]
-    runs = latency.get("runs", [])
-    run_count = len(runs) or 1
-    timed = workload["timed_requests"] * run_count
-    required = limits["completed_requests"] * run_count
     calibration = report.get("calibration")
 
     if workload["smoke"]:
         summary = "**Smoke run.** A full run is required to qualify for the candidate SLA."
+    elif latency is None:
+        summary = "**Quality-only run.** This run measured perplexity and resident weights."
     elif variant == "fp16":
         summary = "**FP16 reference.** Candidate targets are shown for comparison."
     else:
         summary = f"**Candidate SLA {status(sla['passes'])}.**"
 
-    latency_label = "Median run p95" if runs else "p95"
-    table = markdown_table(
-        ("Metric", "Measured", "Candidate target", "Result"),
-        [
-            ("GPU-resident weights", mib(latency["weight_bytes"]),
-             f"<= {mib(limits['weight_bytes'])}", status(checks["weights"])),
-            ("Peak CUDA allocation", mib(latency["peak_cuda_allocated_bytes"]), "-", "-"),
-            ("Perplexity", f"{quality['perplexity']:.3f} ({sla['perplexity_ratio']:.3f}x FP16)",
-             f"<= {perplexity_limit:.3f} ({limits['perplexity_ratio']:.2f}x FP16)", status(checks["quality"])),
+    weight_bytes = report["weight_bytes"] if latency is None else latency["weight_bytes"]
+    rows = [
+        ("GPU-resident weights", mib(weight_bytes), f"<= {mib(limits['weight_bytes'])}", status(checks["weights"])),
+        ("Perplexity", f"{quality['perplexity']:.3f} ({sla['perplexity_ratio']:.3f}x FP16)",
+         f"<= {perplexity_limit:.3f} ({limits['perplexity_ratio']:.2f}x FP16)", status(checks["quality"])),
+    ]
+    runs = []
+    if latency is not None:
+        completed = latency["completed_requests"]
+        runs = latency.get("runs", [])
+        run_count = len(runs) or 1
+        timed = workload["timed_requests"] * run_count
+        required = limits["completed_requests"] * run_count
+        latency_label = "Median run p95" if runs else "p95"
+        rows.insert(1, ("Peak CUDA allocation", mib(latency["peak_cuda_allocated_bytes"]), "-", "-"))
+        rows.extend([
             (f"{latency_label} time to first token", f"{latency['p95_ttft_ms']:.2f} ms",
              f"<= {limits['p95_ttft_ms']:g} ms", status(checks["ttft"])),
             (f"{latency_label} decode time", f"{latency['p95_decode_ms_per_token']:.2f} ms/token",
              f"<= {limits['p95_decode_ms_per_token']:g} ms/token", status(checks["decode"])),
             ("Completed requests", f"{completed:,} / {timed:,}",
              f"{required:,} / {required:,}", status(checks["reliability"])),
-        ],
-    )
+        ])
     lines = [
         "# Qwen quantization benchmark",
         "",
@@ -71,13 +74,18 @@ def format_report(report):
         "",
         summary,
         "",
-        table,
+        markdown_table(("Metric", "Measured", "Candidate target", "Result"), rows),
         "",
-        f"- **Workload** Batch size {workload['batch_size']}, {workload['prompt_tokens']} input tokens, "
-        f"{workload['output_tokens']} generated tokens, {workload['warmup_requests']} warm-up requests.",
-        f"- **Quality evaluation** {workload['dataset_config']} `{workload['quality_split']}` split, "
-        f"{quality['scored_tokens']:,} scored tokens.",
     ]
+    if latency is not None:
+        lines.append(
+            f"- **Workload** Batch size {workload['batch_size']}, {workload['prompt_tokens']} input tokens, "
+            f"{workload['output_tokens']} generated tokens, {workload['warmup_requests']} warm-up requests."
+        )
+    lines.append(
+        f"- **Quality evaluation** {workload['dataset_config']} `{workload['quality_split']}` split, "
+        f"{quality['scored_tokens']:,} scored tokens."
+    )
     if calibration:
         lines.append(
             f"- **Calibration** `{calibration['dataset']}` ({calibration['config']}, {calibration['split']}), "

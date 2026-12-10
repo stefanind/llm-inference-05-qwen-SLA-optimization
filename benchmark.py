@@ -25,6 +25,7 @@ from benchmark_metrics import (
     measure_latency,
     measure_perplexity,
     resident_weight_bytes,
+    score_quality,
     summarize_latency,
 )
 
@@ -35,9 +36,11 @@ def main():
     parser.add_argument("--split", choices=("validation", "test"), default="validation")
     parser.add_argument("--candidate", metavar="MODULE:FUNCTION", help="Load your quantized model")
     parser.add_argument("--reference", type=Path, help="FP16 report from the matching workload")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--latency-runs", type=int, default=1, help="Number of latency runs (default: 1)"
     )
+    mode.add_argument("--quality-only", action="store_true", help="Score perplexity and weights without timing requests")
     parser.add_argument("--smoke", action="store_true", help="Run a short check without SLA certification")
     args = parser.parse_args()
 
@@ -71,13 +74,16 @@ def main():
         "dataset_revision": DATASET_REVISION,
         "quality_split": args.split,
         "quality_window_tokens": WINDOW_TOKENS,
-        "batch_size": 1,
-        "prompt_tokens": PROMPT_TOKENS,
-        "output_tokens": OUTPUT_TOKENS,
-        "warmup_requests": warmup_requests,
-        "timed_requests": timed_requests,
-        "smoke": args.smoke,
     }
+    if not args.quality_only:
+        workload.update(
+            batch_size=1,
+            prompt_tokens=PROMPT_TOKENS,
+            output_tokens=OUTPUT_TOKENS,
+            warmup_requests=warmup_requests,
+            timed_requests=timed_requests,
+        )
+    workload["smoke"] = args.smoke
     environment = {
         "gpu": torch.cuda.get_device_name(device),
         "compute_capability": list(torch.cuda.get_device_capability(device)),
@@ -88,20 +94,24 @@ def main():
     reference = None
     if args.reference:
         reference = json.loads(args.reference.read_text(encoding="utf-8"))
+        reference_workload = reference.get("workload", {})
+        if args.quality_only and isinstance(reference_workload, dict):
+            reference_workload = {key: reference_workload.get(key) for key in workload}
         if (
             reference.get("variant") != "fp16"
-            or reference.get("workload") != workload
+            or reference_workload != workload
             or reference.get("environment") != environment
         ):
             parser.error("Use an FP16 report from the same workload, GPU model, and runtime versions")
         loader = getattr(importlib.import_module(module), function)
 
     tokenizer = transformers.AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-    prompt_count = warmup_requests + timed_requests
-    train_tokens = read_tokens(tokenizer, "train", limit=prompt_count * PROMPT_TOKENS)
-    if train_tokens.numel() != prompt_count * PROMPT_TOKENS:
-        raise ValueError("WikiText-2 train did not provide enough tokens for the latency prompts")
-    prompts = train_tokens.reshape(prompt_count, PROMPT_TOKENS)
+    if not args.quality_only:
+        prompt_count = warmup_requests + timed_requests
+        train_tokens = read_tokens(tokenizer, "train", limit=prompt_count * PROMPT_TOKENS)
+        if train_tokens.numel() != prompt_count * PROMPT_TOKENS:
+            raise ValueError("WikiText-2 train did not provide enough tokens for the latency prompts")
+        prompts = train_tokens.reshape(prompt_count, PROMPT_TOKENS)
     quality_limit = 2 * WINDOW_TOKENS if args.smoke else None
     quality_tokens = read_tokens(tokenizer, args.split, limit=quality_limit)
 
@@ -110,11 +120,12 @@ def main():
     model = loader(model_id=MODEL_ID, revision=MODEL_REVISION, device=device).eval()
     resident_weight_bytes(model, device)
 
-    print(f"Each run has {timed_requests} timed requests after {warmup_requests} warm-ups", flush=True)
     latency_runs = []
-    for run in range(1, run_count + 1):
-        print(f"Latency run {run}/{run_count}", flush=True)
-        latency_runs.append(measure_latency(model, prompts, device, warmup_requests))
+    if not args.quality_only:
+        print(f"Each run has {timed_requests} timed requests after {warmup_requests} warm-ups", flush=True)
+        for run in range(1, run_count + 1):
+            print(f"Latency run {run}/{run_count}", flush=True)
+            latency_runs.append(measure_latency(model, prompts, device, warmup_requests))
 
     print(f"Scoring {variant} perplexity on {args.split}", flush=True)
     quality = measure_perplexity(model, quality_tokens, device)
@@ -123,7 +134,11 @@ def main():
         run["weight_bytes"] = max(run["weight_bytes"], weight_bytes)
 
     reference_perplexity = reference["quality"]["perplexity"] if reference else quality["perplexity"]
-    latency, sla = summarize_latency(latency_runs, quality, reference_perplexity, args.smoke)
+    if args.quality_only:
+        latency = None
+        sla = score_quality(quality, weight_bytes, reference_perplexity)
+    else:
+        latency, sla = summarize_latency(latency_runs, quality, reference_perplexity, args.smoke)
     report = {
         "variant": variant,
         "workload": workload,
@@ -134,19 +149,26 @@ def main():
         "reference": {"path": str(args.reference) if args.reference else None, "perplexity": reference_perplexity},
         "sla": sla,
     }
+    if args.quality_only:
+        report["weight_bytes"] = weight_bytes
     if (calibration := getattr(model, "calibration_metadata", None)) is not None:
         report["calibration"] = calibration
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"Weights: {latency['weight_bytes'] / 1024**2:.2f} MiB | PPL: {quality['perplexity']:.3f}")
-    label = "Median run p95" if run_count > 1 else "p95"
-    print(
-        f"{label} TTFT: {latency['p95_ttft_ms']:.2f} ms | "
-        f"{label} decode: {latency['p95_decode_ms_per_token']:.2f} ms/token"
-    )
-    if args.candidate and not args.smoke:
-        print("Candidate SLA: PASS" if sla["passes"] else "Candidate SLA: FAIL")
+    reported_weights = weight_bytes if args.quality_only else latency["weight_bytes"]
+    print(f"Weights: {reported_weights / 1024**2:.2f} MiB | PPL: {quality['perplexity']:.3f}")
+    if args.quality_only and args.candidate and not args.smoke:
+        threshold = reference_perplexity * LIMITS["perplexity_ratio"]
+        print(f"Perplexity target: {'PASS' if sla['checks']['quality'] else 'FAIL'} (<= {threshold:.3f})")
+    if latency is not None:
+        label = "Median run p95" if run_count > 1 else "p95"
+        print(
+            f"{label} TTFT: {latency['p95_ttft_ms']:.2f} ms | "
+            f"{label} decode: {latency['p95_decode_ms_per_token']:.2f} ms/token"
+        )
+        if args.candidate and not args.smoke:
+            print("Candidate SLA: PASS" if sla["passes"] else "Candidate SLA: FAIL")
     print(f"Report: {args.output}")
 
 

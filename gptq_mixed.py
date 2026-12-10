@@ -205,6 +205,10 @@ def load_model(
     return model
 
 
+def load_group16(*, model_id, revision, device):
+    return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=16)
+
+
 def load_group32(*, model_id, revision, device):
     return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=32)
 

@@ -18,12 +18,3 @@ Measure how much GPU-resident weight storage you can remove while meeting qualit
 
 The output JSON includes per-request latency samples, runtime versions, benchmark settings, and the SLA checks. An execution error aborts the run. Among configurations that pass, the smallest `latency.weight_bytes` wins.
 
-## GPTQ with group-64 MLPs and a group-32 tied table
-
-On a Colab T4, upload `benchmark.py`, `benchmark_inputs.py`, `benchmark_metrics.py`, `gptq_mixed.py`, `mixed_precision.py`, and `requirements.txt`. Use an FP16 reference from the same workload and runtime. This candidate calibrates on WikiText-2 train and evaluates on WikiText-2 validation. It packs the MLPs in INT4 and uses a single shared INT8 table for the token embeddings and output head.
-
-```bash
-python benchmark.py --candidate gptq_mixed:load_mlp64_embedding32 \
-  --reference results/fp16-validation.json \
-  --output results/gptq-mlp-g64-embed-g32-validation.json
-```
