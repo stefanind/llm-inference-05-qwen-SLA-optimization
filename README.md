@@ -2,6 +2,27 @@
 
 Measure how much GPU-resident weight storage you can remove while meeting quality and latency targets on one T4. The FP16 reference and quantized candidates use the same PyTorch harness, Qwen checkpoint revision, tokenizer, and WikiText-2 raw data revision.
 
+## Navigate the repository
+
+Start in the experiment logbook to follow the runs in order, beginning with the FP16 baseline. Open a Markdown report for the SLA table and the JSON file with the same name for the raw measurements. To reproduce a run, use `benchmark.py` with the corresponding candidate loader and a matching FP16 reference.
+
+| Path | What's inside |
+| --- | --- |
+| [experiment_logbook/](experiment_logbook/) | Numbered experiment notes covering the motivation, setup, results, and next decisions. |
+| [reports/](reports/) | Readable Markdown tables with measured values, targets, and pass/fail checks. |
+| [results/](results/) | Raw benchmark JSON with workload settings, quality and memory measurements, and per-request timings when measured. |
+| [benchmark.py](benchmark.py) | Command-line entry point for the FP16 baseline and quantized candidates. It coordinates each run and writes the JSON result. |
+| [benchmark_inputs.py](benchmark_inputs.py) | Pinned model and dataset revisions, workload sizes, model loading, and WikiText-2 and C4 token loading. |
+| [benchmark_metrics.py](benchmark_metrics.py) | Perplexity scoring, resident weight accounting, CUDA latency timing, and SLA checks. |
+| [gptq_mixed.py](gptq_mixed.py) | GPTQ calibration, the quantization solver, and candidate loaders for the tested group sizes and precisions. |
+| [mixed_precision.py](mixed_precision.py) | INT4 packing, INT8 weight handling, tied embedding and output-head modules, and the round-to-nearest candidate. |
+| [format_report.py](format_report.py) | Converts a JSON result into a Markdown report. |
+| [requirements.txt](requirements.txt) | Pinned Python dependencies for the benchmark. |
+| [README.md](README.md) | Project scope, repository guide, and benchmark definitions. |
+| [.gitignore](.gitignore) | Keeps local notebooks and algorithm exploration out of version control. |
+| `colab.ipynb` | Local notebook for checking the T4 runtime, running the benchmark, and downloading results. Git-ignored. |
+| `algorithm_implementations/` | Local exploration notebooks for GPTQ and AWQ. Git-ignored. |
+
 ## What the report measures
 
 | Metric | Candidate target |
@@ -17,14 +38,3 @@ Measure how much GPU-resident weight storage you can remove while meeting qualit
 - **Memory** counts distinct storage for registered parameters and buffers, including padding present in those allocations and any tracked quantization metadata. Tied weights that share storage count once. The report also gives peak PyTorch CUDA allocation during the timed phase. The harness checks that the weights and warm-up KV caches are on the same GPU, with FP16 KV tensors.
 
 The output JSON includes per-request latency samples, runtime versions, benchmark settings, and the SLA checks. An execution error aborts the run. Among configurations that pass, the smallest `latency.weight_bytes` wins.
-
-## Evaluate GPTQ with group-16 MLPs and a group-32 tied INT4 table
-
-The candidate uses GPTQ INT4 for the MLP projections and for the shared embedding and output head. It calibrates on WikiText-2 train, scores perplexity on the full validation split, and runs the standard latency benchmark once. Projected resident weight storage is 344.20 MiB.
-
-```bash
-python benchmark.py --candidate gptq_mixed:load_mlp16_embedding32_int4 \
-  --reference results/fp16-validation.json \
-  --output results/gptq-mlp-g16-embed-int4-g32-validation.json
-```
-

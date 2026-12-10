@@ -236,6 +236,15 @@ def load_mlp16_embedding32_int4(*, model_id, revision, device):
     )
 
 
+def load_mlp16_embedding16_int4(*, model_id, revision, device):
+    return load_model(
+        model_id=model_id, revision=revision, device=device,
+        mlp_group_size=16,
+        embedding_group_size=16,
+        embedding_bits=4,
+    )
+
+
 def load_group32(*, model_id, revision, device):
     return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=32)
 
