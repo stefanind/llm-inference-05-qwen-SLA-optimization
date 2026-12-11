@@ -182,14 +182,16 @@ def quantize_model(
     return model.eval()
 
 
-def sample_calibration_windows(tokenizer, *, dataset="wikitext"):
+def sample_calibration_windows(tokenizer, *, dataset="wikitext", window_count=CALIBRATION_WINDOWS):
+    if window_count < 1:
+        raise ValueError("The number of calibration windows must be positive")
     source = CALIBRATION_SOURCES[dataset]
     tokens = read_c4_tokens(tokenizer) if dataset == "c4" else read_tokens(tokenizer, "train")
     count = tokens.numel() // WINDOW_TOKENS
-    if count < CALIBRATION_WINDOWS:
-        raise ValueError(f"{source['dataset']} train must supply {CALIBRATION_WINDOWS} full calibration windows")
+    if count < window_count:
+        raise ValueError(f"{source['dataset']} train must supply {window_count} full calibration windows")
     generator = torch.Generator().manual_seed(CALIBRATION_SEED)
-    indices = torch.randperm(count, generator=generator)[:CALIBRATION_WINDOWS]
+    indices = torch.randperm(count, generator=generator)[:window_count]
     return tokens[:count * WINDOW_TOKENS].view(count, WINDOW_TOKENS)[indices]
 
 
@@ -202,11 +204,16 @@ def load_model(
     embedding_group_size=None,
     embedding_bits=8,
     calibration_dataset="wikitext",
+    calibration_window_count=CALIBRATION_WINDOWS,
 ):
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
     source = CALIBRATION_SOURCES[calibration_dataset]
-    print(f"GPTQ: sampling {CALIBRATION_WINDOWS} calibration windows from {source['dataset']} train", flush=True)
-    windows = sample_calibration_windows(tokenizer, dataset=calibration_dataset)
+    print(
+        f"GPTQ: sampling {calibration_window_count} calibration windows of {WINDOW_TOKENS} tokens "
+        f"from {source['dataset']} train",
+        flush=True,
+    )
+    windows = sample_calibration_windows(tokenizer, dataset=calibration_dataset, window_count=calibration_window_count)
     model = load_fp16(model_id=model_id, revision=revision, device=device)
     model = quantize_model(
         model, windows,
@@ -247,6 +254,12 @@ def load_mlp16_embedding16_int4(*, model_id, revision, device):
 
 def load_group32(*, model_id, revision, device):
     return load_model(model_id=model_id, revision=revision, device=device, mlp_group_size=32)
+
+
+def load_group32_cal128(*, model_id, revision, device):
+    return load_model(
+        model_id=model_id, revision=revision, device=device, mlp_group_size=32, calibration_window_count=128
+    )
 
 
 def load_group32_c4(*, model_id, revision, device):

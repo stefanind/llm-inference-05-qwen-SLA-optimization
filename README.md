@@ -4,7 +4,7 @@ Measure how much GPU-resident weight storage you can remove while meeting qualit
 
 ## Navigate the repository
 
-Start in the experiment logbook to follow the runs in order, beginning with the FP16 baseline. Open a Markdown report for the SLA table and the JSON file with the same name for the raw measurements. To reproduce a run, use `benchmark.py` with the corresponding candidate loader and a matching FP16 reference.
+Start in the experiment logbook to follow the runs in order, beginning with the FP16 baseline. Open a Markdown report for the SLA table and the JSON file with the same name for the raw measurements.
 
 | Path | What's inside |
 | --- | --- |
