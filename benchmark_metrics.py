@@ -70,12 +70,11 @@ def decode(model, prompt, first_token_ready=None):
     return next_token, output.past_key_values
 
 
-def check_kv_cache(cache, device):
+def check_kv_cache(cache, device, *, expected_tokens=PROMPT_TOKENS + OUTPUT_TOKENS - 1):
     if cache is None or not cache.layers:
         raise ValueError("Expected a Transformers KV cache")
-    expected = PROMPT_TOKENS + OUTPUT_TOKENS - 1
-    if cache.get_seq_length() != expected:
-        raise ValueError(f"Expected {expected} cached tokens after decoding")
+    if cache.get_seq_length() != expected_tokens:
+        raise ValueError(f"Expected {expected_tokens} cached tokens after decoding")
     for layer in cache.layers:
         for tensor in (layer.keys, layer.values):
             if tensor is None or tensor.device != device or tensor.dtype != torch.float16:

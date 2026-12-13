@@ -9,11 +9,13 @@ Start in the experiment logbook to follow the runs in order, beginning with the 
 | Path | What's inside |
 | --- | --- |
 | [experiment_logbook/](experiment_logbook/) | Numbered experiment notes covering the motivation, setup, results, and next decisions. |
+| [profile_traces/](profile_traces/) | JSON objects of the profile traces to be opened in Perfetto. |
 | [reports/](reports/) | Readable Markdown tables with measured values, targets, and pass/fail checks. |
 | [results/](results/) | Raw benchmark JSON with workload settings, quality and memory measurements, and per-request timings when measured. |
 | [benchmark.py](benchmark.py) | Command-line entry point for the FP16 baseline and quantized candidates. It coordinates each run and writes the JSON result. |
 | [benchmark_inputs.py](benchmark_inputs.py) | Pinned model and dataset revisions, workload sizes, model loading, and WikiText-2 and C4 token loading. |
 | [benchmark_metrics.py](benchmark_metrics.py) | Perplexity scoring, resident weight accounting, CUDA latency timing, and SLA checks. |
+| [profile_decode.py](profile_decode.py) | Captures and compares CPU and CUDA traces for FP16 and the 128-window GPTQ candidate. |
 | [gptq_mixed.py](gptq_mixed.py) | GPTQ calibration, the quantization solver, and candidate loaders for the tested group sizes and precisions. |
 | [mixed_precision.py](mixed_precision.py) | INT4 packing, INT8 weight handling, tied embedding and output-head modules, and the round-to-nearest candidate. |
 | [format_report.py](format_report.py) | Converts a JSON result into a Markdown report. |
